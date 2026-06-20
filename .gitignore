@@ -1,0 +1,6 @@
+# OS / editor cruft
+.DS_Store
+*.swp
+*~
+
+# keep scripts executable; nothing machine-local is generated in-repo

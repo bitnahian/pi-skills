@@ -1,0 +1,1 @@
+!bw status 2>/dev/null | grep -q '"status":"unlocked"' && bw get notes 'Pi - Openrouter API Key' || printf '%s' "$OPENROUTER_API_KEY"
