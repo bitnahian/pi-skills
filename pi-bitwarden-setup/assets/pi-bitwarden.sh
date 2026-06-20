@@ -29,8 +29,12 @@ bw-unlock() {
     echo "bw-unlock: vault already unlocked this session."
     return 0
   fi
+  # NOTE: do NOT redirect stderr here — `bw unlock` prints the
+  # "Master password:" prompt to stderr and reads the answer from the
+  # TTY. With `2>/dev/null` the prompt vanishes and the command appears
+  # to hang in a fresh terminal while silently waiting for input.
   local sess
-  if ! sess=$(bw unlock --raw 2>/dev/null) || [ -z "$sess" ]; then
+  if ! sess=$(bw unlock --raw) || [ -z "$sess" ]; then
     echo "bw-unlock: failed (not logged in? run: bw login)" >&2
     return 1
   fi
