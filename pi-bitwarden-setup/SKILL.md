@@ -37,30 +37,58 @@ get` will actually succeed.
 
 No credentials are stored in the skill repo. The key lives only in Bitwarden.
 
+## Manual prerequisites (must be done in YOUR terminal first)
+
+Three things cannot be done by an agent (no TTY / master password), and must
+be done in the shell that launches the agent (so `BW_SESSION` is inherited):
+
+1. **Log in (once, ever):** `bw login` — interactive, master password.
+2. **Unlock (once per terminal session):** `bw-unlock` — exports `BW_SESSION`
+   into the shell. The agent and pi inherit it; without it, the secure note
+   cannot be read or created.
+3. **Provide the OpenRouter key** — only needed when the secure note does not
+   exist yet (or when updating it). Either run `setup.sh` in your own terminal
+   so its hidden prompt reads it, or `export OPENROUTER_API_KEY=sk-or-...` in
+   the shell that launches the agent. Never pass `--key` unless you accept it
+   leaking into shell history / `ps`.
+
+`preflight.sh` checks all of this read-only and tells you exactly what's left.
+It is the gate the agent uses before taking over.
+
 ## Setup
 
-Run the setup script. It is idempotent — re-running after a skill update adopts
-the new asset versions without clobbering your vault note (use `--update-note`
-to replace the stored key).
+First run the **read-only** preflight gate. It prints a checklist and exits 0
+only when every manual prerequisite is satisfied (so `setup.sh` can finish
+non-interactively):
+
+```bash
+./scripts/preflight.sh
+```
+
+- If it prints `PREFLIGHT: FAIL`, do the listed manual steps in your terminal,
+  then re-run `preflight.sh`.
+- Once it prints `PREFLIGHT: PASS`, apply the configuration:
 
 ```bash
 ./scripts/setup.sh
 ```
 
-Interactive bits the script can't do for you (master password / API key entry):
+`setup.sh` is fault-tolerant and resumable: it does all vault-INDEPENDENT file
+work first (helper install, rc wiring, `auth.json` merge), then the
+vault-dependent secure-note step. If the vault isn't usable in the shell, the
+note step is DEFERRED with a clear resume instruction and Phase A still
+completes — re-running after `bw-unlock` finishes it. Nothing is left
+half-configured. Re-running after a skill update adopts the new asset versions
+without clobbering your vault note (use `--update-note` to replace the stored
+key).
 
-1. **`bw login`** — if not logged in, the script stops and tells you to run
-   `bw login`, then re-run `setup.sh`.
-2. **Unlock** — if the vault is locked, it tells you to run `bw-unlock`
-   (or `export BW_SESSION="$(bw unlock --raw)"`), then re-run.
-3. **The OpenRouter key** — needed only when creating the secure note. The
-   script takes it from, in order: `--key <KEY>`, the `OPENROUTER_API_KEY` env
-   var, or an interactive prompt (`read -s`, input hidden). **Prefer the prompt
-   or env var** — `--key` leaks into shell history / `ps`. If stdin isn't a TTY
-   (e.g. an agent runs the script), it asks you to `export OPENROUTER_API_KEY`
-   first or run the script yourself in a real terminal.
+The OpenRouter key (when the note must be created) is taken from, in order:
+`--key <KEY>`, the `OPENROUTER_API_KEY` env var, or an interactive prompt
+(`read -s`, input hidden). **Prefer the prompt or env var** — `--key` leaks
+into shell history / `ps`.
 
-Flags:
+Flags (`preflight.sh` shares `--key`, `--item-name`, `--rc-file`,
+`--update-note` so its key-availability check is accurate):
 
 ```
 --key <KEY>          Provide the OpenRouter key (avoid; see above).
@@ -68,7 +96,7 @@ Flags:
                      "Pi - Openrouter API Key").
 --rc-file <PATH>     Target rc file (default: ~/.zshrc, or ~/.bashrc if $SHELL is bash).
 --update-note        Replace the stored key in the existing secure note.
---no-verify          Skip the end-of-run resolution check.
+--no-verify          (setup.sh) Skip the end-of-run resolution check.
 ```
 
 ## Verify
@@ -80,6 +108,9 @@ Flags:
 Checks `bw` is installed, the helper is installed and sourced, `auth.json` has
 the `!command`, the vault is unlocked, and the key actually resolves (masked) —
 exactly the path pi uses (`execSync` of the `!`-stripped command).
+
+(`preflight.sh` is the read-only "is setup ready to run / did it finish?"
+check; `verify.sh` is the post-setup "does it actually resolve?" check.)
 
 ## Day-to-day usage after setup
 
@@ -100,13 +131,46 @@ Caveats:
 
 ## Agent notes
 
-- This skill is safe to load and run; it never logs keys. Prefer running
-  `setup.sh` *in the user's own terminal* so the API key is entered via the
-  hidden prompt and never passes through the model. If you must run it from the
-  agent, ask the user to `export OPENROUTER_API_KEY=...` in their shell first,
-  then run `./scripts/setup.sh` (the var is inherited).
-- `setup.sh` resolves its own directory through symlinks, so it works whether
-  invoked from the skills repo directly or from a symlinked
+**Gate on preflight before taking over.** This is the core rule, baked in so
+the agent never runs into a half-done state:
+
+1. Run `./scripts/preflight.sh` first (read-only, safe any time).
+2. If it prints `PREFLIGHT: FAIL`, **stop**. Present the enumerated manual
+   steps to the user verbatim and ask them to perform them in their own
+   terminal (the one that launches the agent, so `BW_SESSION` is inherited).
+   Do NOT run `setup.sh` yet. Have the user re-run `preflight.sh` (or you
+   re-run it once they confirm) until it PASSes.
+3. Only once preflight prints `PREFLIGHT: PASS`, run `./scripts/setup.sh` — it
+   will complete non-interactively (creating the note from
+   `$OPENROUTER_API_KEY` if needed) and self-verify.
+4. Run `./scripts/verify.sh` to confirm end-to-end resolution. Paste the user
+   the masked `key resolves to: ...` line.
+
+Why the gate exists: `setup.sh`'s only vault-dependent step is creating the
+secure note, which needs the vault unlocked AND `BW_SESSION` inherited into the
+agent's environment AND the key available without a TTY prompt. preflight
+detects all three; without them the agent cannot finish. (If the user can't get
+`BW_SESSION` into the agent env, the correct fallback is for the USER to run
+`setup.sh` themselves in their terminal, where `bw-unlock` + the hidden prompt
+work — tell them so.)
+
+Fault-tolerance guarantees (so you can act confidently):
+- `setup.sh` completes Phase A (helper, rc, `auth.json`) even when the vault is
+  locked — it defers only the note step with a clear resume message. So a
+  preflight-misjudged run still leaves files correct, never half-written.
+- Before overwriting `auth.json`, if the existing `openrouter.key` is a literal
+  key (not a `!command`), it's backed up to `auth.json.bak.pre-bw`.
+- `setup.sh` is resumable/idempotent: re-running after a fix completes the
+  remainder; re-running after a skill update adopts new asset versions without
+  touching the vault note (use `--update-note` to replace the stored key).
+- The `auth.json` merge is additive: re-running after a future `/login` for
+  another provider keeps that provider intact; only `openrouter` is rewritten.
+
+Other notes:
+- This skill never logs keys. Prefer the user running `setup.sh` in their own
+  terminal so the API key is entered via the hidden prompt and never passes
+  through the model. If you run it from the agent, have the user
+  `export OPENROUTER_API_KEY=...` first (the var is inherited).
+- `setup.sh` / `preflight.sh` resolve their own directory through symlinks, so
+  they work whether invoked from the skills repo directly or from a symlinked
   `~/.pi/agent/skills/pi-bitwarden-setup`.
-- The auth.json merge is additive: re-running after a future `/login` for
-  another provider keeps that provider intact; only `openrouter` is (re)written.
